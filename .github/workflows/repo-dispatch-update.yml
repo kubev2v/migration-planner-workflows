@@ -90,7 +90,77 @@ jobs:
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
           owner: kubev2v
 
+      - name: 🔎 Check queued update PR
+        id: queue
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+          BASE_BRANCH: ${{ inputs.target-branch }}
+          PR_BRANCH: ${{ inputs.pr-branch-prefix }}-${{ inputs.target-branch }}
+          SOURCE_REPO: ${{ inputs.source-repo }}
+          SHA: ${{ inputs.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ ! "$SOURCE_REPO" =~ ^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$ || ! "$SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Invalid source repository or SHA." >&2
+            exit 1
+          fi
+
+          pr=$(gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" \
+            -f state=open \
+            -f base="$BASE_BRANCH" \
+            -f head="${GITHUB_REPOSITORY%/*}:$PR_BRANCH" \
+            --jq '.[0] // empty')
+          [[ -n "$pr" ]] || exit 0
+
+          if ! jq -e --arg bot "${APP_SLUG:?Missing GitHub App slug}[bot]" '.user.login == $bot' <<< "$pr" > /dev/null; then
+            echo "The open PR for $PR_BRANCH belongs to a different author." >&2
+            exit 1
+          fi
+
+          pr_id=$(jq -er '.node_id' <<< "$pr")
+          queue_query='query($id: ID!) { node(id: $id) { ... on PullRequest { isInMergeQueue } } }'
+          queued=$(gh api graphql -f query="$queue_query" -f id="$pr_id" --jq '.data.node.isInMergeQueue')
+          case "$queued" in
+            false) exit 0 ;;
+            true) ;;
+            *)
+              echo "Could not determine the merge queue status for $PR_BRANCH." >&2
+              exit 1
+              ;;
+          esac
+
+          previous_sha=$(jq -er '.body' <<< "$pr" | sed -n 's/^- \*\*SHA\*\*: //p')
+          if [[ ! "$previous_sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Could not read the previous UI SHA from the update PR." >&2
+            exit 1
+          fi
+          if [[ "$previous_sha" == "$SHA" ]]; then
+            echo "already-current=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # A newer notification may have arrived while this job was running.
+          source_head=$(git ls-remote --exit-code "https://github.com/$SOURCE_REPO.git" "refs/heads/$BASE_BRANCH" | cut -f1)
+          if [[ "$SHA" != "$source_head" ]]; then
+            echo "Rejecting stale notification $SHA. $SOURCE_REPO $BASE_BRANCH is at $source_head." >&2
+            exit 1
+          fi
+
+          dequeue_query='mutation($id: ID!) { dequeuePullRequest(input: {id: $id}) { clientMutationId } }'
+          if gh api graphql -f query="$dequeue_query" -f id="$pr_id" > /dev/null; then
+            printf 'Removed the older update for `%s` from the merge queue before applying `%s`.\n' \
+              "$PR_BRANCH" "$SHA" >> "$GITHUB_STEP_SUMMARY"
+          else
+            # The old PR may have merged since we looked it up.
+            queued=$(gh api graphql -f query="$queue_query" -f id="$pr_id" --jq '.data.node.isInMergeQueue')
+            [[ "$queued" == false ]]
+          fi
+
       - name: Create Pull Request
+        if: steps.queue.outputs.already-current != 'true'
         uses: peter-evans/create-pull-request@v8
         with:
           token: ${{ steps.app-token.outputs.token }}
